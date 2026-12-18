@@ -59,7 +59,7 @@ public class AnalysisJobCallbackController {
 
     @ExceptionHandler(DataAccessException.class)
     public ResponseEntity<ErrorResponse> handleDataAccess(DataAccessException ex) {
-        log.error("callback persistence failed");
+        log.error("callback persistence failed", ex);
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                 .body(new ErrorResponse("CALLBACK_SAVE_FAILED", "상태 저장에 실패했습니다."));
     }

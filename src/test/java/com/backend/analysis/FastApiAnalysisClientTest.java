@@ -1,17 +1,27 @@
 package com.backend.analysis;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.backend.config.TraceIdFilter;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.client.MockRestServiceServer;
+import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestTemplate;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.io.EOFException;
+import java.io.IOException;
+import java.net.ConnectException;
+import java.net.SocketException;
 import java.time.LocalDateTime;
 import java.util.UUID;
 
@@ -23,6 +33,12 @@ import static org.springframework.test.web.client.match.MockRestRequestMatchers.
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withException;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
 
 class FastApiAnalysisClientTest {
@@ -85,7 +101,7 @@ class FastApiAnalysisClientTest {
         assertTrue(result.isRemoteExists());
         assertFalse(result.isAccepted());
         assertEquals("PROCESSING", result.getRemoteStatus());
-        assertNull(result.getAcceptedAt());
+        assertEquals(LocalDateTime.of(2026, 11, 19, 1, 2, 3), result.getAcceptedAt());
     }
 
     @Test
@@ -95,7 +111,7 @@ class FastApiAnalysisClientTest {
         assertTrue(result.isRemoteExists());
         assertFalse(result.isAccepted());
         assertEquals("COMPLETED", result.getRemoteStatus());
-        assertNull(result.getAcceptedAt());
+        assertEquals(LocalDateTime.of(2026, 11, 19, 1, 2, 3), result.getAcceptedAt());
     }
 
     @Test
@@ -105,7 +121,7 @@ class FastApiAnalysisClientTest {
         assertTrue(result.isRemoteExists());
         assertFalse(result.isAccepted());
         assertEquals("FAILED", result.getRemoteStatus());
-        assertNull(result.getAcceptedAt());
+        assertEquals(LocalDateTime.of(2026, 11, 19, 1, 2, 3), result.getAcceptedAt());
     }
 
     @Test
@@ -173,6 +189,75 @@ class FastApiAnalysisClientTest {
     }
 
     @Test
+    void submit_http4xxAnd5xx_logsBodyErrorFieldsAndIgnoresEmptyOrNonJson() {
+        Logger logger = (Logger) LoggerFactory.getLogger(FastApiAnalysisClient.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<ILoggingEvent>();
+        appender.start();
+        logger.addAppender(appender);
+        Level previous = logger.getLevel();
+        logger.setLevel(Level.ERROR);
+        try {
+            UUID jobId = UUID.fromString("2e4a5d27-d7f1-4cfc-bf1e-941d013c6724");
+            UUID videoId = UUID.randomUUID();
+            String marker = "VIDEO_BYTES_SHOULD_NOT_BE_LOGGED";
+            server.expect(requestTo("http://localhost:8000/internal/analysis-jobs"))
+                    .andExpect(method(HttpMethod.POST))
+                    .andRespond(withStatus(HttpStatus.BAD_REQUEST)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .body("{\"error_code\":\"BODY_FIELD_CODE\",\"message\":\"body field message\","
+                                    + "\"blob\":\"" + marker + "\"}"));
+
+            FastApiAcceptanceResult clientError = client.submit(jobId, videoId, "videos/key.MOV");
+
+            assertEquals(FastApiAcceptanceResult.ERROR_CLIENT, clientError.getErrorCode());
+            assertEquals("FastAPI returned HTTP 400", clientError.getErrorMessage());
+            assertEquals(
+                    "FASTAPI_CLIENT_ERROR status=400 error_code=BODY_FIELD_CODE message=body field message"
+                            + " trace_id=" + TRACE_ID + " job_id=" + jobId,
+                    errorLog(appender)
+            );
+            assertFalse(errorLog(appender).contains(marker));
+            assertFalse(errorLog(appender).contains(TOKEN));
+
+            appender.list.clear();
+            server.reset();
+            server.expect(requestTo("http://localhost:8000/internal/analysis-jobs"))
+                    .andExpect(method(HttpMethod.POST))
+                    .andRespond(withStatus(HttpStatus.BAD_REQUEST).body(""));
+            FastApiAcceptanceResult emptyBody = client.submit(jobId, videoId, "videos/key.MOV");
+            assertEquals(FastApiAcceptanceResult.ERROR_CLIENT, emptyBody.getErrorCode());
+            assertEquals(
+                    "FASTAPI_CLIENT_ERROR status=400 error_code=null message=null"
+                            + " trace_id=" + TRACE_ID + " job_id=" + jobId,
+                    errorLog(appender)
+            );
+
+            appender.list.clear();
+            server.reset();
+            server.expect(requestTo("http://localhost:8000/internal/analysis-jobs"))
+                    .andExpect(method(HttpMethod.POST))
+                    .andRespond(withStatus(HttpStatus.INTERNAL_SERVER_ERROR)
+                            .contentType(MediaType.TEXT_PLAIN)
+                            .body("not-json " + marker));
+            FastApiAcceptanceResult plainBody = client.submit(jobId, videoId, "videos/key.MOV");
+            assertEquals(FastApiAcceptanceResult.OUTCOME_SERVER_ERROR, plainBody.getOutcome());
+            assertEquals(FastApiAcceptanceResult.ERROR_SERVER, plainBody.getErrorCode());
+            assertEquals("FastAPI returned HTTP 500", plainBody.getErrorMessage());
+            String serverLog = errorLog(appender);
+            assertEquals(
+                    "FASTAPI_SERVER_ERROR status=500 error_code=null message=null"
+                            + " trace_id=" + TRACE_ID + " job_id=" + jobId,
+                    serverLog
+            );
+            assertFalse(serverLog.contains(marker));
+            assertFalse(serverLog.contains("not-json"));
+        } finally {
+            logger.detachAppender(appender);
+            logger.setLevel(previous);
+        }
+    }
+
+    @Test
     void submit_http500TextPlain_doesNotRequireJson() {
         UUID jobId = UUID.randomUUID();
         UUID videoId = UUID.randomUUID();
@@ -206,6 +291,54 @@ class FastApiAnalysisClientTest {
 
         assertEquals(FastApiAcceptanceResult.ERROR_SERVER, result.getErrorCode());
         assertTrue(result.isRetryable());
+    }
+
+    @Test
+    void submit_http504_isServerErrorNotClientTimeout() {
+        UUID jobId = UUID.randomUUID();
+        UUID videoId = UUID.randomUUID();
+
+        server.expect(requestTo("http://localhost:8000/internal/analysis-jobs"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withStatus(HttpStatus.GATEWAY_TIMEOUT)
+                        .contentType(MediaType.TEXT_PLAIN)
+                        .body("gateway timeout"));
+
+        FastApiAcceptanceResult result = client.submit(jobId, videoId, "videos/key.MOV");
+
+        assertTrue(result.isRetryable());
+        assertEquals(FastApiAcceptanceResult.ERROR_SERVER, result.getErrorCode());
+        assertTrue(!FastApiAcceptanceResult.ERROR_TIMEOUT.equals(result.getErrorCode()));
+        assertEquals("FastAPI returned HTTP 504", result.getErrorMessage());
+    }
+
+    @Test
+    void submit_connectionRefusedResetAndDroppedResponse_areConnectionFailed() {
+        assertSubmitNetworkIo(new ConnectException("Connection refused"));
+        assertSubmitNetworkIo(new SocketException("Connection reset"));
+        assertSubmitNetworkIo(new EOFException("Unexpected end of file from server"));
+    }
+
+    @Test
+    void submit_droppedBodyAfterHeaders_isConnectionFailedNotRequestFailed() {
+        RestTemplate restTemplate = mock(RestTemplate.class);
+        when(restTemplate.exchange(anyString(), eq(HttpMethod.POST), any(), eq(String.class)))
+                .thenThrow(new RestClientException(
+                        "dropped response",
+                        new EOFException("Unexpected end of file from server")
+                ));
+        FastApiAnalysisClient direct = new FastApiAnalysisClient(
+                restTemplate,
+                JsonMapper.builder().build(),
+                "http://localhost:8000",
+                TOKEN
+        );
+
+        FastApiAcceptanceResult result = direct.submit(UUID.randomUUID(), UUID.randomUUID(), "videos/key.MOV");
+
+        assertEquals(FastApiAcceptanceResult.ERROR_CONNECTION, result.getErrorCode());
+        assertEquals(FastApiAcceptanceResult.OUTCOME_CONNECTION_FAILED, result.getOutcome());
+        assertTrue(!FastApiAcceptanceResult.ERROR_REQUEST_FAILED.equals(result.getErrorCode()));
     }
 
     @Test
@@ -383,6 +516,20 @@ class FastApiAnalysisClientTest {
         assertNull(result.getCallbackDelivered());
     }
 
+    private String errorLog(ListAppender<ILoggingEvent> appender) {
+        String found = null;
+        for (ILoggingEvent event : appender.list) {
+            if (event.getLevel() != Level.ERROR) {
+                continue;
+            }
+            String message = event.getFormattedMessage();
+            if (message.startsWith("FASTAPI_CLIENT_ERROR") || message.startsWith("FASTAPI_SERVER_ERROR")) {
+                found = message;
+            }
+        }
+        return found;
+    }
+
     private FastApiAcceptanceResult postStatus(HttpStatus httpStatus, String remoteStatus) {
         UUID jobId = UUID.randomUUID();
         server.expect(requestTo("http://localhost:8000/internal/analysis-jobs"))
@@ -407,5 +554,18 @@ class FastApiAnalysisClientTest {
         assertEquals(FastApiAcceptanceResult.OUTCOME_CLIENT_ERROR, result.getOutcome());
         assertEquals(FastApiAcceptanceResult.ERROR_CLIENT, result.getErrorCode());
         assertNull(result.getAcceptedAt());
+    }
+
+    private void assertSubmitNetworkIo(IOException failure) {
+        server.reset();
+        server.expect(requestTo("http://localhost:8000/internal/analysis-jobs"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withException(failure));
+
+        FastApiAcceptanceResult result = client.submit(UUID.randomUUID(), UUID.randomUUID(), "videos/key.MOV");
+
+        assertEquals(FastApiAcceptanceResult.ERROR_CONNECTION, result.getErrorCode());
+        assertEquals(FastApiAcceptanceResult.OUTCOME_CONNECTION_FAILED, result.getOutcome());
+        assertTrue(!FastApiAcceptanceResult.ERROR_REQUEST_FAILED.equals(result.getErrorCode()));
     }
 }

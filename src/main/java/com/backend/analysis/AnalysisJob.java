@@ -27,6 +27,7 @@ public class AnalysisJob {
     public static final String ERROR_GET_NOT_FOUND = "GET_NOT_FOUND";
     public static final String ERROR_GET_NOT_FOUND_EXHAUSTED = "GET_NOT_FOUND_EXHAUSTED";
     public static final String ERROR_PROCESSING_TIMEOUT = "PROCESSING_TIMEOUT";
+    public static final String ERROR_FASTAPI_JOB_NOT_FOUND = "FASTAPI_JOB_NOT_FOUND";
 
     public static final String SCHEDULER_TASK_DISPATCH = "DISPATCH";
     public static final String SCHEDULER_TASK_RECOVERY = "RECOVERY";

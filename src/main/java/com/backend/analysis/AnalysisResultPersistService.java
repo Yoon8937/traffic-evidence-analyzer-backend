@@ -3,6 +3,7 @@ package com.backend.analysis;
 import com.backend.exception.CallbackConflictException;
 import com.backend.exception.CallbackValidationException;
 import com.backend.exception.JobNotFoundException;
+import jakarta.persistence.EntityManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
@@ -27,15 +28,18 @@ public class AnalysisResultPersistService {
 
     private final AnalysisJobRepository analysisJobRepository;
     private final AnalysisResultRepository analysisResultRepository;
+    private final EntityManager entityManager;
     private final ObjectMapper objectMapper;
 
     public AnalysisResultPersistService(
             AnalysisJobRepository analysisJobRepository,
             AnalysisResultRepository analysisResultRepository,
+            EntityManager entityManager,
             ObjectMapper objectMapper
     ) {
         this.analysisJobRepository = analysisJobRepository;
         this.analysisResultRepository = analysisResultRepository;
+        this.entityManager = entityManager;
         this.objectMapper = objectMapper;
     }
 
@@ -96,7 +100,7 @@ public class AnalysisResultPersistService {
             );
         }
 
-        analysisResultRepository.save(toResult(job.getId(), payload));
+        entityManager.persist(toResult(job.getId(), payload));
         job.setStatus(AnalysisJob.STATUS_COMPLETED);
         if (finishedAt != null) {
             job.setFinishedAt(finishedAt);

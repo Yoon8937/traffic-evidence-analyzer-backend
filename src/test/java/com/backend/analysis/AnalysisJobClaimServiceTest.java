@@ -8,6 +8,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -17,6 +18,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -75,6 +77,37 @@ class AnalysisJobClaimServiceTest {
         assertTrue(jobId != null);
         LocalDateTime now = LocalDateTime.now();
         assertTrue(now.minusMinutes(properties.getProcessingTimeoutMinutes()).isBefore(now));
+        assertFalse(properties.getScheduler().isEnabled());
+        assertEquals(30000L, properties.getScheduler().getDispatchIntervalMs());
+        assertEquals(3600L, properties.getUnacceptedWarnSeconds());
+    }
+
+    @Test
+    void claimDispatchJobsOrdersByCreatedAtAndKeepsNullErrorGap() {
+        when(query.getResultList()).thenReturn(List.of());
+
+        claimService.claimDispatchJobs(20, LocalDateTime.now(), 60, "owner-order");
+
+        ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+        verify(entityManager).createNativeQuery(sql.capture());
+        String claimSql = sql.getValue();
+        assertTrue(claimSql.contains("ORDER BY created_at ASC, id ASC"));
+        assertTrue(claimSql.contains("error_code IS NULL AND dispatch_inflight = TRUE"));
+        assertTrue(claimSql.contains("accepted_at IS NULL"));
+    }
+
+    @Test
+    void claimRecoveryJobsSelectsPendingAcceptedRowWithNoError() {
+        when(query.getResultList()).thenReturn(List.of());
+
+        claimService.claimRecoveryJobs(20, LocalDateTime.now(), 60, "owner-recovery");
+
+        ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+        verify(entityManager).createNativeQuery(sql.capture());
+        String recoverySql = sql.getValue();
+        assertTrue(recoverySql.contains("status = :pending"));
+        assertTrue(recoverySql.contains("accepted_at IS NOT NULL AND error_code IS NULL"));
+        assertTrue(recoverySql.contains("FOR UPDATE SKIP LOCKED"));
     }
 
     @Test
@@ -155,6 +188,39 @@ class AnalysisJobClaimServiceTest {
         assertTrue(applied);
         assertEquals(AnalysisJob.STATUS_FAILED, job.getStatus());
         verify(analysisJobRepository).findByIdForUpdate(jobId);
+    }
+
+    @Test
+    void applyWithoutLeaseLocksWritesAndClearsInFlightInOneTransaction() throws Exception {
+        UUID jobId = UUID.randomUUID();
+        AnalysisJob job = AnalysisJob.pendingJob(UUID.randomUUID());
+        job.setId(jobId);
+        when(analysisJobRepository.findByIdForUpdate(jobId)).thenReturn(Optional.of(job));
+        when(query.executeUpdate()).thenReturn(1);
+        AtomicBoolean wroteAfterLock = new AtomicBoolean(false);
+
+        boolean applied = claimService.applyWithoutLease(jobId, current -> {
+            wroteAfterLock.set(true);
+            current.setAcceptedAt(LocalDateTime.of(2026, 12, 6, 1, 0));
+            analysisJobRepository.save(current);
+        }, true);
+
+        assertTrue(applied);
+        assertTrue(wroteAfterLock.get());
+        assertEquals(LocalDateTime.of(2026, 12, 6, 1, 0), job.getAcceptedAt());
+        verify(analysisJobRepository).findByIdForUpdate(jobId);
+        verify(analysisJobRepository).save(job);
+        ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+        verify(entityManager).createNativeQuery(sql.capture());
+        assertTrue(sql.getValue().contains("dispatch_inflight"));
+        verify(query).setParameter("inFlight", false);
+        verify(query).executeUpdate();
+
+        Transactional transaction = AnalysisJobClaimService.class
+                .getMethod("applyWithoutLease", UUID.class, java.util.function.Consumer.class, boolean.class)
+                .getAnnotation(Transactional.class);
+        assertNotNull(transaction);
+        assertFalse(transaction.readOnly());
     }
 
     @Test

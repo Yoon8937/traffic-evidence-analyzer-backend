@@ -3,14 +3,20 @@ package com.backend.analysis;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 
+import java.lang.reflect.Field;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -19,6 +25,7 @@ import java.util.function.Consumer;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -47,7 +54,8 @@ class AnalysisJobServiceTest {
                 analysisJobRepository,
                 fastApiAnalysisClient,
                 analysisResultPersistService,
-                analysisJobClaimService
+                analysisJobClaimService,
+                60
         );
         lenient().when(analysisJobRepository.save(any(AnalysisJob.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
@@ -55,8 +63,26 @@ class AnalysisJobServiceTest {
                 .thenReturn(false);
         lenient().when(analysisJobClaimService.reserveDispatchAttempt(any(), anyInt()))
                 .thenReturn(true);
+        lenient().when(analysisJobClaimService.claimUploadDispatch(any(), anyInt(), any()))
+                .thenAnswer(invocation -> new SchedulerLease(
+                        invocation.getArgument(0),
+                        invocation.getArgument(2),
+                        AnalysisJob.SCHEDULER_TASK_DISPATCH,
+                        "upload-token"
+                ));
         lenient().when(analysisJobClaimService.applyIfLeaseHeld(any(), any(), any(Boolean.class)))
-                .thenReturn(false);
+                .thenAnswer(invocation -> {
+                    Consumer<AnalysisJob> work = invocation.getArgument(1);
+                    if (work == null) {
+                        return false;
+                    }
+                    AnalysisJob captured = capturedJob(work);
+                    if (captured == null) {
+                        return false;
+                    }
+                    work.accept(captured);
+                    return true;
+                });
     }
 
     @Test
@@ -91,8 +117,10 @@ class AnalysisJobServiceTest {
     }
 
     @Test
-    void dispatch_processingWithoutPriorAccept_doesNotSaveResponseAcceptedAt() {
+    void dispatch_processing202StaysPendingAndIsRecoveryTarget() {
         AnalysisJob job = AnalysisJob.pendingJob(UUID.randomUUID());
+        job.setErrorCode(FastApiAcceptanceResult.ERROR_QUEUE_FULL);
+        job.setErrorMessage("Too many in-progress jobs");
         FastApiAcceptanceResult result = remoteExists("PROCESSING");
         result.setAcceptedAt(LocalDateTime.of(2026, 11, 20, 1, 0));
         when(fastApiAnalysisClient.submit(job.getId(), job.getVideoId(), OBJECT_KEY)).thenReturn(result);
@@ -100,27 +128,134 @@ class AnalysisJobServiceTest {
         analysisJobService.dispatchToFastApi(job, OBJECT_KEY);
         analysisJobService.dispatchToFastApi(job, OBJECT_KEY);
 
-        assertNull(job.getAcceptedAt());
         assertEquals(AnalysisJob.STATUS_PENDING, job.getStatus());
-        assertEquals(AnalysisJob.ERROR_RECOVERY_NOT_IMPLEMENTED, job.getErrorCode());
+        assertEquals(LocalDateTime.of(2026, 11, 20, 1, 0), job.getAcceptedAt());
+        assertNull(job.getErrorCode());
+        assertNull(job.getErrorMessage());
         assertNull(job.getStartedAt());
         assertNull(job.getFinishedAt());
+        assertTrue(isRecoveryTarget(job));
+        verify(fastApiAnalysisClient, times(1)).submit(job.getId(), job.getVideoId(), OBJECT_KEY);
+        verify(fastApiAnalysisClient, never()).getJobStatus(any());
+    }
+
+    @Test
+    void dispatch_completedWithoutResultFieldsFetchesOnceAndDoesNotInsert() {
+        AnalysisJob job = AnalysisJob.pendingJob(UUID.randomUUID());
+        FastApiAcceptanceResult result = remoteExists("COMPLETED");
+        result.setAcceptedAt(LocalDateTime.of(2026, 11, 20, 1, 0));
+        when(fastApiAnalysisClient.submit(job.getId(), job.getVideoId(), OBJECT_KEY)).thenReturn(result);
+
+        analysisJobService.dispatchToFastApi(job, OBJECT_KEY);
+
+        assertEquals(AnalysisJob.STATUS_PENDING, job.getStatus());
+        assertNull(job.getErrorCode());
+        assertEquals(LocalDateTime.of(2026, 11, 20, 1, 0), job.getAcceptedAt());
+        assertNull(job.getStartedAt());
+        verify(fastApiAnalysisClient, times(1)).getJobStatus(job.getId());
+        verify(analysisResultPersistService, never()).persistFromGet(any(), any());
         verify(fastApiAnalysisClient, times(1)).submit(job.getId(), job.getVideoId(), OBJECT_KEY);
     }
 
     @Test
-    void dispatch_completed_doesNotInventResult() {
-        assertRemoteTerminalDoesNotInventResult("COMPLETED");
+    void dispatch_completedGetUsesExistingPersistPath() {
+        AnalysisJob job = AnalysisJob.pendingJob(UUID.randomUUID());
+        FastApiAcceptanceResult result = remoteExists("COMPLETED");
+        when(fastApiAnalysisClient.submit(job.getId(), job.getVideoId(), OBJECT_KEY)).thenReturn(result);
+        FastApiJobStatusResponse fetched = remoteStatus("COMPLETED");
+        when(fastApiAnalysisClient.getJobStatus(job.getId())).thenReturn(fetched);
+
+        analysisJobService.dispatchToFastApi(job, OBJECT_KEY);
+
+        verify(analysisResultPersistService).persistFromGet(job.getId(), fetched);
+        assertNull(job.getErrorCode());
+        verify(fastApiAnalysisClient, times(1)).submit(job.getId(), job.getVideoId(), OBJECT_KEY);
     }
 
     @Test
-    void dispatch_failed_doesNotInventResult() {
-        assertRemoteTerminalDoesNotInventResult("FAILED");
+    void dispatch_failedBodyStaysPendingUntilGet() {
+        AnalysisJob job = AnalysisJob.pendingJob(UUID.randomUUID());
+        job.setErrorCode(FastApiAcceptanceResult.ERROR_SERVER);
+        FastApiAcceptanceResult result = remoteExists("FAILED");
+        result.setAcceptedAt(LocalDateTime.of(2026, 11, 20, 1, 0));
+        when(fastApiAnalysisClient.submit(job.getId(), job.getVideoId(), OBJECT_KEY)).thenReturn(result);
+
+        analysisJobService.dispatchToFastApi(job, OBJECT_KEY);
+
+        assertEquals(AnalysisJob.STATUS_PENDING, job.getStatus());
+        assertNull(job.getErrorCode());
+        assertEquals(LocalDateTime.of(2026, 11, 20, 1, 0), job.getAcceptedAt());
+        assertNull(job.getStartedAt());
+        assertTrue(isRecoveryTarget(job));
+        verify(fastApiAnalysisClient, times(1)).getJobStatus(job.getId());
+        verify(fastApiAnalysisClient, times(1)).submit(job.getId(), job.getVideoId(), OBJECT_KEY);
+    }
+
+    @Test
+    void dispatch_failedGetAppliesRemoteError() {
+        AnalysisJob job = AnalysisJob.pendingJob(UUID.randomUUID());
+        FastApiAcceptanceResult result = remoteExists("FAILED");
+        result.setAcceptedAt(LocalDateTime.of(2026, 11, 20, 1, 0));
+        when(fastApiAnalysisClient.submit(job.getId(), job.getVideoId(), OBJECT_KEY)).thenReturn(result);
+        FastApiJobStatusResponse fetched = remoteStatus("FAILED");
+        fetched.setErrorCode("ANALYSIS_FAILED");
+        fetched.setErrorMessage("detector crashed");
+        when(fastApiAnalysisClient.getJobStatus(job.getId())).thenReturn(fetched);
+
+        analysisJobService.dispatchToFastApi(job, OBJECT_KEY);
+
+        assertEquals(AnalysisJob.STATUS_FAILED, job.getStatus());
+        assertEquals("ANALYSIS_FAILED", job.getErrorCode());
+        assertEquals("detector crashed", job.getErrorMessage());
+        verify(fastApiAnalysisClient, times(1)).getJobStatus(job.getId());
+    }
+
+    @Test
+    void dispatch_completedGetFailureLeavesPendingForRecovery() {
+        AnalysisJob job = AnalysisJob.pendingJob(UUID.randomUUID());
+        FastApiAcceptanceResult result = remoteExists("COMPLETED");
+        result.setAcceptedAt(LocalDateTime.of(2026, 11, 20, 2, 0));
+        when(fastApiAnalysisClient.submit(job.getId(), job.getVideoId(), OBJECT_KEY)).thenReturn(result);
+        when(fastApiAnalysisClient.getJobStatus(job.getId())).thenThrow(new IllegalStateException("dropped"));
+
+        analysisJobService.dispatchToFastApi(job, OBJECT_KEY);
+
+        assertEquals(AnalysisJob.STATUS_PENDING, job.getStatus());
+        assertEquals(LocalDateTime.of(2026, 11, 20, 2, 0), job.getAcceptedAt());
+        assertNull(job.getErrorCode());
+        assertTrue(isRecoveryTarget(job));
+        verify(analysisResultPersistService, never()).persistFromGet(any(), any());
+    }
+
+    @Test
+    void dispatch_acceptedDoesNotRegressProcessingCompletedOrFailed() {
+        assertAcceptedDoesNotRegress(AnalysisJob.STATUS_PROCESSING, "CALLBACK");
+        assertAcceptedDoesNotRegress(AnalysisJob.STATUS_COMPLETED, "DONE");
+        assertAcceptedDoesNotRegress(AnalysisJob.STATUS_FAILED, "ANALYSIS_FAILED");
+    }
+
+    @Test
+    void dispatch_processingDoesNotRegressCompleted() {
+        AnalysisJob job = AnalysisJob.pendingJob(UUID.randomUUID());
+        when(fastApiAnalysisClient.submit(job.getId(), job.getVideoId(), OBJECT_KEY))
+                .thenReturn(remoteExists("PROCESSING"));
+        when(analysisJobClaimService.applyIfLeaseHeld(any(), any(), eq(true))).thenAnswer(invocation -> {
+            job.setStatus(AnalysisJob.STATUS_COMPLETED);
+            job.setErrorCode("DONE");
+            Consumer<AnalysisJob> work = invocation.getArgument(1);
+            work.accept(job);
+            return true;
+        });
+
+        analysisJobService.dispatchToFastApi(job, OBJECT_KEY);
+
+        assertEquals(AnalysisJob.STATUS_COMPLETED, job.getStatus());
+        assertEquals("DONE", job.getErrorCode());
     }
 
     @Test
     void dispatch_queueFull_retriesSameJobIdAfterDelay() {
-        assertRetryKeepsJobId(retryable(
+        assertNonCountingStaysPending(retryable(
                 FastApiAcceptanceResult.OUTCOME_SERVER_ERROR,
                 FastApiAcceptanceResult.ERROR_QUEUE_FULL,
                 "Too many in-progress jobs"
@@ -129,7 +264,7 @@ class AnalysisJobServiceTest {
 
     @Test
     void dispatch_workerUnavailable_retriesSameJobIdAfterDelay() {
-        assertRetryKeepsJobId(retryable(
+        assertNonCountingStaysPending(retryable(
                 FastApiAcceptanceResult.OUTCOME_SERVER_ERROR,
                 FastApiAcceptanceResult.ERROR_WORKER_UNAVAILABLE,
                 "Analysis worker unavailable"
@@ -142,8 +277,8 @@ class AnalysisJobServiceTest {
         when(fastApiAnalysisClient.submit(job.getId(), job.getVideoId(), OBJECT_KEY))
                 .thenReturn(retryable(
                         FastApiAcceptanceResult.OUTCOME_SERVER_ERROR,
-                        FastApiAcceptanceResult.ERROR_QUEUE_FULL,
-                        "Too many in-progress jobs"
+                        FastApiAcceptanceResult.ERROR_SERVER,
+                        "FastAPI returned HTTP 500"
                 ));
 
         analysisJobService.dispatchToFastApi(job, OBJECT_KEY);
@@ -184,13 +319,22 @@ class AnalysisJobServiceTest {
         analysisJobService.dispatchToFastApi(unauthorized, OBJECT_KEY);
         analysisJobService.dispatchToFastApi(unauthorized, OBJECT_KEY);
 
+        AnalysisJob unprocessable = AnalysisJob.pendingJob(UUID.randomUUID());
+        when(fastApiAnalysisClient.submit(unprocessable.getId(), unprocessable.getVideoId(), OBJECT_KEY))
+                .thenReturn(clientError(422));
+        analysisJobService.dispatchToFastApi(unprocessable, OBJECT_KEY);
+        analysisJobService.dispatchToFastApi(unprocessable, OBJECT_KEY);
+
         assertEquals(AnalysisJob.STATUS_FAILED, badRequest.getStatus());
         assertEquals(AnalysisJob.STATUS_FAILED, unauthorized.getStatus());
+        assertEquals(AnalysisJob.STATUS_FAILED, unprocessable.getStatus());
         assertEquals(Integer.valueOf(0), badRequest.getRetryCount());
         assertEquals(Integer.valueOf(0), unauthorized.getRetryCount());
+        assertEquals(Integer.valueOf(0), unprocessable.getRetryCount());
         assertNull(badRequest.getAcceptedAt());
         verify(fastApiAnalysisClient, times(1)).submit(badRequest.getId(), badRequest.getVideoId(), OBJECT_KEY);
         verify(fastApiAnalysisClient, times(1)).submit(unauthorized.getId(), unauthorized.getVideoId(), OBJECT_KEY);
+        verify(fastApiAnalysisClient, times(1)).submit(unprocessable.getId(), unprocessable.getVideoId(), OBJECT_KEY);
     }
 
     @Test
@@ -213,12 +357,12 @@ class AnalysisJobServiceTest {
                 FastApiAcceptanceResult.ERROR_SERVER,
                 "FastAPI returned HTTP 500"
         ));
-        assertRetryKeepsJobId(retryable(
+        assertNonCountingStaysPending(retryable(
                 FastApiAcceptanceResult.OUTCOME_TIMEOUT,
                 FastApiAcceptanceResult.ERROR_TIMEOUT,
                 "FastAPI request timed out"
         ));
-        assertRetryKeepsJobId(retryable(
+        assertNonCountingStaysPending(retryable(
                 FastApiAcceptanceResult.OUTCOME_CONNECTION_FAILED,
                 FastApiAcceptanceResult.ERROR_CONNECTION,
                 "FastAPI connection failed"
@@ -434,7 +578,11 @@ class AnalysisJobServiceTest {
     void processingTimeoutMarksFailedUnlessCompleted() {
         AnalysisJob job = AnalysisJob.pendingJob(UUID.randomUUID());
         job.setStatus(AnalysisJob.STATUS_PROCESSING);
-        when(analysisJobRepository.findByIdForUpdate(job.getId())).thenReturn(java.util.Optional.of(job));
+        when(analysisJobClaimService.applyWithoutLease(eq(job.getId()), any(), eq(false))).thenAnswer(invocation -> {
+            Consumer<AnalysisJob> writer = invocation.getArgument(1);
+            writer.accept(job);
+            return true;
+        });
         analysisJobService.markProcessingTimeout(job);
         assertEquals(AnalysisJob.STATUS_FAILED, job.getStatus());
         assertEquals(AnalysisJob.ERROR_PROCESSING_TIMEOUT, job.getErrorCode());
@@ -444,7 +592,11 @@ class AnalysisJobServiceTest {
     void processingTimeoutDoesNotChangeCompletedJob() {
         AnalysisJob job = AnalysisJob.pendingJob(UUID.randomUUID());
         job.setStatus(AnalysisJob.STATUS_COMPLETED);
-        when(analysisJobRepository.findByIdForUpdate(job.getId())).thenReturn(java.util.Optional.of(job));
+        when(analysisJobClaimService.applyWithoutLease(eq(job.getId()), any(), eq(false))).thenAnswer(invocation -> {
+            Consumer<AnalysisJob> writer = invocation.getArgument(1);
+            writer.accept(job);
+            return true;
+        });
         analysisJobService.markProcessingTimeout(job);
         assertEquals(AnalysisJob.STATUS_COMPLETED, job.getStatus());
         verify(analysisJobRepository, never()).save(job);
@@ -466,13 +618,14 @@ class AnalysisJobServiceTest {
         assertEquals(LocalDateTime.of(2026, 11, 24, 5, 0), job.getAcceptedAt());
         assertEquals(Integer.valueOf(2), job.getRetryCount());
         verify(fastApiAnalysisClient).submit(job.getId(), job.getVideoId(), OBJECT_KEY);
-        verify(analysisJobClaimService).setDispatchInFlight(job.getId(), false);
+        verify(analysisJobClaimService).applyIfLeaseHeld(any(), any(), eq(true));
+        verify(analysisJobClaimService).releaseLease(any());
     }
 
     @Test
     void dispatch_retryCountTwoWithoutInFlightExhaustsWithoutHttp() {
         AnalysisJob job = AnalysisJob.pendingJob(UUID.randomUUID());
-        job.setErrorCode(FastApiAcceptanceResult.ERROR_QUEUE_FULL);
+        job.setErrorCode(FastApiAcceptanceResult.ERROR_SERVER);
         job.setRetryCount(2);
         job.setUpdatedAt(LocalDateTime.now());
         when(analysisJobClaimService.isDispatchInFlight(job.getId())).thenReturn(false);
@@ -487,7 +640,7 @@ class AnalysisJobServiceTest {
     @Test
     void dispatch_lostLeaseAfterHttpDoesNotSaveStaleJob() {
         AnalysisJob job = AnalysisJob.pendingJob(UUID.randomUUID());
-        job.setErrorCode(FastApiAcceptanceResult.ERROR_QUEUE_FULL);
+        job.setErrorCode(FastApiAcceptanceResult.ERROR_SERVER);
         job.setRetryCount(1);
         job.setUpdatedAt(LocalDateTime.now().minusSeconds(5));
         SchedulerLease lease = new SchedulerLease(
@@ -517,7 +670,11 @@ class AnalysisJobServiceTest {
         committed.setId(stale.getId());
         committed.setStatus(AnalysisJob.STATUS_COMPLETED);
         committed.setFinishedAt(LocalDateTime.of(2026, 11, 24, 7, 0));
-        when(analysisJobRepository.findByIdForUpdate(stale.getId())).thenReturn(java.util.Optional.of(committed));
+        when(analysisJobClaimService.applyWithoutLease(eq(stale.getId()), any(), eq(false))).thenAnswer(invocation -> {
+            Consumer<AnalysisJob> writer = invocation.getArgument(1);
+            writer.accept(committed);
+            return true;
+        });
 
         analysisJobService.markProcessingTimeout(stale);
 
@@ -558,13 +715,137 @@ class AnalysisJobServiceTest {
         committed.setId(stale.getId());
         committed.setStatus(AnalysisJob.STATUS_FAILED);
         committed.setErrorCode("ANALYSIS_FAILED");
-        when(analysisJobRepository.findByIdForUpdate(stale.getId())).thenReturn(java.util.Optional.of(committed));
+        when(analysisJobClaimService.applyWithoutLease(eq(stale.getId()), any(), eq(false))).thenAnswer(invocation -> {
+            Consumer<AnalysisJob> writer = invocation.getArgument(1);
+            writer.accept(committed);
+            return true;
+        });
 
         analysisJobService.markProcessingTimeout(stale);
 
         assertEquals(AnalysisJob.STATUS_FAILED, stale.getStatus());
         assertEquals("ANALYSIS_FAILED", stale.getErrorCode());
         verify(analysisJobRepository, never()).save(any(AnalysisJob.class));
+    }
+
+    @Test
+    void timeoutNotFoundMarksProcessingJobFailed() {
+        AnalysisJob job = AnalysisJob.pendingJob(UUID.randomUUID());
+        job.setStatus(AnalysisJob.STATUS_PROCESSING);
+        SchedulerLease lease = timeoutLease(job);
+        when(analysisJobClaimService.applyIfLeaseHeld(eq(lease), any(), eq(false))).thenAnswer(invocation -> {
+            Consumer<AnalysisJob> writer = invocation.getArgument(1);
+            writer.accept(job);
+            return true;
+        });
+
+        analysisJobService.markFastApiJobNotFound(job, lease);
+
+        assertEquals(AnalysisJob.STATUS_FAILED, job.getStatus());
+        assertEquals(AnalysisJob.ERROR_FASTAPI_JOB_NOT_FOUND, job.getErrorCode());
+        assertNotNull(job.getFinishedAt());
+        verify(analysisJobRepository).save(job);
+    }
+
+    @Test
+    void timeoutNotFoundDoesNotChangeCompletedJob() {
+        AnalysisJob committed = AnalysisJob.pendingJob(UUID.randomUUID());
+        committed.setStatus(AnalysisJob.STATUS_COMPLETED);
+        committed.setFinishedAt(LocalDateTime.of(2026, 12, 16, 5, 0));
+        SchedulerLease lease = timeoutLease(committed);
+        when(analysisJobClaimService.applyIfLeaseHeld(eq(lease), any(), eq(false))).thenAnswer(invocation -> {
+            Consumer<AnalysisJob> writer = invocation.getArgument(1);
+            writer.accept(committed);
+            return true;
+        });
+
+        analysisJobService.markFastApiJobNotFound(committed, lease);
+
+        assertEquals(AnalysisJob.STATUS_COMPLETED, committed.getStatus());
+        assertEquals(LocalDateTime.of(2026, 12, 16, 5, 0), committed.getFinishedAt());
+        assertNull(committed.getErrorCode());
+        verify(analysisJobRepository, never()).save(any(AnalysisJob.class));
+    }
+
+    @Test
+    void timeoutNotFoundDoesNotChangeFailedJob() {
+        AnalysisJob committed = AnalysisJob.pendingJob(UUID.randomUUID());
+        committed.setStatus(AnalysisJob.STATUS_FAILED);
+        committed.setErrorCode("ANALYSIS_FAILED");
+        committed.setFinishedAt(LocalDateTime.of(2026, 12, 16, 5, 30));
+        SchedulerLease lease = timeoutLease(committed);
+        when(analysisJobClaimService.applyIfLeaseHeld(eq(lease), any(), eq(false))).thenAnswer(invocation -> {
+            Consumer<AnalysisJob> writer = invocation.getArgument(1);
+            writer.accept(committed);
+            return true;
+        });
+
+        analysisJobService.markFastApiJobNotFound(committed, lease);
+
+        assertEquals(AnalysisJob.STATUS_FAILED, committed.getStatus());
+        assertEquals("ANALYSIS_FAILED", committed.getErrorCode());
+        assertEquals(LocalDateTime.of(2026, 12, 16, 5, 30), committed.getFinishedAt());
+        verify(analysisJobRepository, never()).save(any(AnalysisJob.class));
+    }
+
+    private SchedulerLease timeoutLease(AnalysisJob job) {
+        return new SchedulerLease(
+                job.getId(),
+                "timeout-owner",
+                AnalysisJob.SCHEDULER_TASK_TIMEOUT,
+                "token-timeout"
+        );
+    }
+
+    @Test
+    void dispatch_appliesHttpResultInsideTransactionAfterSubmit() throws Exception {
+        AnalysisJob job = AnalysisJob.pendingJob(UUID.randomUUID());
+        AnalysisJob locked = AnalysisJob.pendingJob(job.getVideoId());
+        locked.setId(job.getId());
+        when(fastApiAnalysisClient.submit(job.getId(), job.getVideoId(), OBJECT_KEY))
+                .thenReturn(accepted(LocalDateTime.of(2026, 12, 6, 1, 0)));
+        when(analysisJobClaimService.claimUploadDispatch(eq(job.getId()), eq(60), any()))
+                .thenReturn(new SchedulerLease(
+                        job.getId(),
+                        AnalysisJobService.UPLOAD_LEASE_OWNER_PREFIX + "order",
+                        AnalysisJob.SCHEDULER_TASK_DISPATCH,
+                        "upload-token"
+                ));
+        when(analysisJobClaimService.applyIfLeaseHeld(any(), any(), eq(true))).thenAnswer(invocation -> {
+            Consumer<AnalysisJob> writer = invocation.getArgument(1);
+            writer.accept(locked);
+            return true;
+        });
+
+        analysisJobService.dispatchToFastApi(job, OBJECT_KEY);
+
+        InOrder order = inOrder(fastApiAnalysisClient, analysisJobClaimService);
+        order.verify(analysisJobClaimService).claimUploadDispatch(eq(job.getId()), eq(60), any());
+        order.verify(fastApiAnalysisClient).submit(job.getId(), job.getVideoId(), OBJECT_KEY);
+        order.verify(analysisJobClaimService).applyIfLeaseHeld(any(), any(), eq(true));
+        order.verify(analysisJobClaimService).releaseLease(any());
+        assertEquals(LocalDateTime.of(2026, 12, 6, 1, 0), locked.getAcceptedAt());
+        assertEquals(LocalDateTime.of(2026, 12, 6, 1, 0), job.getAcceptedAt());
+        assertEquals(AnalysisJob.STATUS_PENDING, job.getStatus());
+        verify(analysisJobRepository, never()).findByIdForUpdate(any());
+        verify(analysisJobClaimService, never()).setDispatchInFlight(any(), eq(false));
+        verify(analysisJobClaimService, never()).applyWithoutLease(any(), any(), any(Boolean.class));
+
+        Transactional claimTransaction = AnalysisJobClaimService.class
+                .getMethod("claimUploadDispatch", UUID.class, int.class, String.class)
+                .getAnnotation(Transactional.class);
+        assertNotNull(claimTransaction);
+        assertEquals(Propagation.REQUIRES_NEW, claimTransaction.propagation());
+        Transactional transaction = AnalysisJobClaimService.class
+                .getMethod("applyWithoutLease", UUID.class, Consumer.class, boolean.class)
+                .getAnnotation(Transactional.class);
+        assertNotNull(transaction);
+        assertFalse(transaction.readOnly());
+        Transactional lockTransaction = AnalysisJobRepository.class
+                .getMethod("findByIdForUpdate", UUID.class)
+                .getAnnotation(Transactional.class);
+        assertNotNull(lockTransaction);
+        assertFalse(lockTransaction.readOnly());
     }
 
     @Test
@@ -591,20 +872,109 @@ class AnalysisJobServiceTest {
         return response;
     }
 
-    private void assertRemoteTerminalDoesNotInventResult(String remoteStatus) {
+    private void assertNonCountingStaysPending(FastApiAcceptanceResult failure) {
         AnalysisJob job = AnalysisJob.pendingJob(UUID.randomUUID());
-        FastApiAcceptanceResult result = remoteExists(remoteStatus);
-        result.setAcceptedAt(LocalDateTime.of(2026, 11, 20, 1, 0));
-        when(fastApiAnalysisClient.submit(job.getId(), job.getVideoId(), OBJECT_KEY)).thenReturn(result);
+        when(fastApiAnalysisClient.submit(job.getId(), job.getVideoId(), OBJECT_KEY)).thenReturn(failure);
+
+        analysisJobService.dispatchToFastApi(job, OBJECT_KEY);
+        assertEquals(AnalysisJob.STATUS_PENDING, job.getStatus());
+        assertEquals(failure.getErrorCode(), job.getErrorCode());
+        assertEquals(Integer.valueOf(0), job.getRetryCount());
+        assertNull(job.getAcceptedAt());
+
+        job.setUpdatedAt(LocalDateTime.now());
+        analysisJobService.dispatchToFastApi(job, OBJECT_KEY);
+        assertEquals(Integer.valueOf(0), job.getRetryCount());
+
+        job.setUpdatedAt(LocalDateTime.now().minusSeconds(2));
+        analysisJobService.dispatchToFastApi(job, OBJECT_KEY);
+        assertEquals(Integer.valueOf(0), job.getRetryCount());
+        assertEquals(AnalysisJob.STATUS_PENDING, job.getStatus());
+        assertEquals(failure.getErrorCode(), job.getErrorCode());
+
+        job.setRetryCount(AnalysisJob.MAX_DISPATCH_RESENDS);
+        job.setUpdatedAt(LocalDateTime.now().minusSeconds(3));
+        analysisJobService.dispatchToFastApi(job, OBJECT_KEY);
+        assertEquals(Integer.valueOf(AnalysisJob.MAX_DISPATCH_RESENDS), job.getRetryCount());
+        assertEquals(AnalysisJob.STATUS_PENDING, job.getStatus());
+        assertEquals(failure.getErrorCode(), job.getErrorCode());
+        verify(fastApiAnalysisClient, times(3)).submit(job.getId(), job.getVideoId(), OBJECT_KEY);
+    }
+
+    private void assertAcceptedDoesNotRegress(String status, String errorCode) {
+        AnalysisJob job = AnalysisJob.pendingJob(UUID.randomUUID());
+        LocalDateTime incoming = LocalDateTime.of(2026, 11, 21, 8, 0);
+        LocalDateTime existing = LocalDateTime.of(2026, 11, 21, 7, 0);
+        when(fastApiAnalysisClient.submit(job.getId(), job.getVideoId(), OBJECT_KEY)).thenReturn(accepted(incoming));
+        when(analysisJobClaimService.applyIfLeaseHeld(any(), any(), eq(true))).thenAnswer(invocation -> {
+            job.setStatus(status);
+            job.setErrorCode(errorCode);
+            job.setErrorMessage("keep");
+            job.setAcceptedAt(AnalysisJob.STATUS_PROCESSING.equals(status) ? null : existing);
+            Consumer<AnalysisJob> work = invocation.getArgument(1);
+            work.accept(job);
+            return true;
+        });
 
         analysisJobService.dispatchToFastApi(job, OBJECT_KEY);
 
-        assertNull(job.getAcceptedAt());
+        assertEquals(status, job.getStatus());
+        assertEquals(errorCode, job.getErrorCode());
+        assertEquals("keep", job.getErrorMessage());
+        if (AnalysisJob.STATUS_PROCESSING.equals(status)) {
+            assertNull(job.getAcceptedAt());
+        } else {
+            assertEquals(existing, job.getAcceptedAt());
+        }
+    }
+
+    @Test
+    void dispatch_lateFailureKeepsCallbackStatus() {
+        assertLateFailureKeepsStatus(AnalysisJob.STATUS_PROCESSING, retryable(
+                FastApiAcceptanceResult.OUTCOME_TIMEOUT,
+                FastApiAcceptanceResult.ERROR_TIMEOUT,
+                "FastAPI request timed out"
+        ));
+        assertLateFailureKeepsStatus(AnalysisJob.STATUS_COMPLETED, retryable(
+                FastApiAcceptanceResult.OUTCOME_TIMEOUT,
+                FastApiAcceptanceResult.ERROR_TIMEOUT,
+                "FastAPI request timed out"
+        ));
+        assertLateFailureKeepsStatus(AnalysisJob.STATUS_PROCESSING, retryable(
+                FastApiAcceptanceResult.OUTCOME_SERVER_ERROR,
+                FastApiAcceptanceResult.ERROR_SERVER,
+                "FastAPI returned HTTP 500"
+        ));
+        assertLateFailureKeepsStatus(AnalysisJob.STATUS_COMPLETED, retryable(
+                FastApiAcceptanceResult.OUTCOME_SERVER_ERROR,
+                FastApiAcceptanceResult.ERROR_SERVER,
+                "FastAPI returned HTTP 502"
+        ));
+        assertLateFailureKeepsStatus(AnalysisJob.STATUS_PROCESSING, clientError(400));
+        assertLateFailureKeepsStatus(AnalysisJob.STATUS_COMPLETED, clientError(422));
+    }
+
+    @Test
+    void dispatch_connectionResetDoesNotIncrementRetryCount() throws Exception {
+        AnalysisJob job = AnalysisJob.pendingJob(UUID.randomUUID());
+        when(fastApiAnalysisClient.submit(job.getId(), job.getVideoId(), OBJECT_KEY))
+                .thenThrow(new org.springframework.web.client.ResourceAccessException(
+                        "I/O error on POST request",
+                        new java.net.SocketException("Connection reset")
+                ));
+
+        analysisJobService.dispatchToFastApi(job, OBJECT_KEY);
         assertEquals(AnalysisJob.STATUS_PENDING, job.getStatus());
-        assertEquals(AnalysisJob.ERROR_RECOVERY_NOT_IMPLEMENTED, job.getErrorCode());
-        assertNull(job.getStartedAt());
-        assertNull(job.getFinishedAt());
-        verify(fastApiAnalysisClient, times(1)).submit(job.getId(), job.getVideoId(), OBJECT_KEY);
+        assertEquals(FastApiAcceptanceResult.ERROR_CONNECTION, job.getErrorCode());
+        assertEquals(Integer.valueOf(0), job.getRetryCount());
+
+        job.setUpdatedAt(LocalDateTime.now().minusSeconds(2));
+        analysisJobService.dispatchToFastApi(job, OBJECT_KEY);
+
+        assertEquals(Integer.valueOf(0), job.getRetryCount());
+        assertEquals(AnalysisJob.STATUS_PENDING, job.getStatus());
+        assertEquals(FastApiAcceptanceResult.ERROR_CONNECTION, job.getErrorCode());
+        verify(analysisJobClaimService, never()).reserveDispatchAttempt(any(), anyInt());
     }
 
     private void assertRetryKeepsJobId(FastApiAcceptanceResult failure) {
@@ -624,6 +994,57 @@ class AnalysisJobServiceTest {
         assertEquals(AnalysisJob.STATUS_PENDING, job.getStatus());
         assertNull(job.getAcceptedAt());
         verify(fastApiAnalysisClient, times(2)).submit(job.getId(), job.getVideoId(), OBJECT_KEY);
+    }
+
+    private static AnalysisJob capturedJob(Consumer<AnalysisJob> work) {
+        Class<?> type = work.getClass();
+        while (type != null && type != Object.class) {
+            for (Field field : type.getDeclaredFields()) {
+                if (!AnalysisJob.class.isAssignableFrom(field.getType())) {
+                    continue;
+                }
+                field.setAccessible(true);
+                try {
+                    Object value = field.get(work);
+                    if (value instanceof AnalysisJob job) {
+                        return job;
+                    }
+                } catch (IllegalAccessException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+            type = type.getSuperclass();
+        }
+        return null;
+    }
+
+    private void assertLateFailureKeepsStatus(String newerStatus, FastApiAcceptanceResult failure) {
+        AnalysisJob job = AnalysisJob.pendingJob(UUID.randomUUID());
+        when(fastApiAnalysisClient.submit(job.getId(), job.getVideoId(), OBJECT_KEY)).thenReturn(failure);
+        when(analysisJobClaimService.applyIfLeaseHeld(any(), any(), eq(true))).thenAnswer(invocation -> {
+            Consumer<AnalysisJob> work = invocation.getArgument(1);
+            AnalysisJob locked = capturedJob(work);
+            locked.setStatus(newerStatus);
+            locked.setErrorCode("FROM_CALLBACK");
+            locked.setErrorMessage("kept");
+            locked.setRetryCount(4);
+            work.accept(locked);
+            return true;
+        });
+
+        analysisJobService.dispatchToFastApi(job, OBJECT_KEY);
+
+        assertEquals(newerStatus, job.getStatus());
+        assertEquals("FROM_CALLBACK", job.getErrorCode());
+        assertEquals("kept", job.getErrorMessage());
+        assertEquals(Integer.valueOf(4), job.getRetryCount());
+        verify(analysisJobRepository, never()).save(job);
+    }
+
+    private boolean isRecoveryTarget(AnalysisJob job) {
+        return AnalysisJob.STATUS_PENDING.equals(job.getStatus())
+                && job.getAcceptedAt() != null
+                && job.getErrorCode() == null;
     }
 
     private FastApiAcceptanceResult accepted(LocalDateTime acceptedAt) {

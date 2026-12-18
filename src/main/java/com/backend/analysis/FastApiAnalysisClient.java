@@ -14,10 +14,12 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestTemplate;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.io.IOException;
 import java.net.SocketTimeoutException;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -70,15 +72,21 @@ public class FastApiAnalysisClient {
             ResponseEntity<String> response = restTemplate.exchange(url, HttpMethod.POST, entity, String.class);
             putDuration(System.currentTimeMillis() - started);
             log.info("FastAPI request finished. httpStatus={}", response.getStatusCode().value());
-            return toResult(response.getStatusCode().value(), response.getBody());
+            return toResult(response.getStatusCode().value(), response.getBody(), jobId);
         } catch (HttpStatusCodeException e) {
             putDuration(System.currentTimeMillis() - started);
             HttpStatusCode statusCode = e.getStatusCode();
             log.info("FastAPI request finished. httpStatus={}", statusCode.value());
-            return toResult(statusCode.value(), e.getResponseBodyAsString());
+            return toResult(statusCode.value(), e.getResponseBodyAsString(), jobId);
         } catch (ResourceAccessException e) {
             putDuration(System.currentTimeMillis() - started);
             return toNetworkFailure(e);
+        } catch (RestClientException e) {
+            putDuration(System.currentTimeMillis() - started);
+            if (isNetworkIoFailure(e)) {
+                return toNetworkFailure(e);
+            }
+            throw e;
         }
     }
 
@@ -102,10 +110,19 @@ public class FastApiAnalysisClient {
         } catch (ResourceAccessException e) {
             putDuration(System.currentTimeMillis() - started);
             return toStatusNetworkFailure(jobId, e);
+        } catch (RestClientException e) {
+            putDuration(System.currentTimeMillis() - started);
+            if (isNetworkIoFailure(e)) {
+                return toStatusNetworkFailure(jobId, e);
+            }
+            throw e;
         }
     }
 
     private FastApiJobStatusResponse toStatusResult(UUID jobId, int status, String body) {
+        if (status >= 400) {
+            logErrorResponse(status, body, jobId);
+        }
         if (status == 200) {
             return parseRemoteStatus(jobId, body);
         }
@@ -240,14 +257,17 @@ public class FastApiAnalysisClient {
         return statusError(jobId, status, FastApiJobStatusResponse.OUTCOME_INVALID);
     }
 
-    private FastApiJobStatusResponse toStatusNetworkFailure(UUID jobId, ResourceAccessException e) {
-        if (isTimeout(e)) {
+    private FastApiJobStatusResponse toStatusNetworkFailure(UUID jobId, Throwable error) {
+        if (isTransportTimeout(error)) {
             return statusError(jobId, 0, FastApiJobStatusResponse.OUTCOME_TIMEOUT);
         }
         return statusError(jobId, 0, FastApiJobStatusResponse.OUTCOME_CONNECTION_FAILED);
     }
 
-    private FastApiAcceptanceResult toResult(int status, String body) {
+    private FastApiAcceptanceResult toResult(int status, String body, UUID jobId) {
+        if (status >= 400) {
+            logErrorResponse(status, body, jobId);
+        }
         if (status == 202) {
             return toAcceptedResponse(body);
         }
@@ -284,6 +304,7 @@ public class FastApiAnalysisClient {
         }
         if ("PROCESSING".equals(remoteStatus) || "COMPLETED".equals(remoteStatus) || "FAILED".equals(remoteStatus)) {
             result.setOutcome(FastApiAcceptanceResult.OUTCOME_REMOTE_EXISTS);
+            result.setAcceptedAt(readAcceptedAt(root));
             return result;
         }
         return invalidResponse(202);
@@ -337,10 +358,10 @@ public class FastApiAnalysisClient {
         return result;
     }
 
-    private FastApiAcceptanceResult toNetworkFailure(ResourceAccessException e) {
+    private FastApiAcceptanceResult toNetworkFailure(Throwable error) {
         FastApiAcceptanceResult result = new FastApiAcceptanceResult();
         result.setHttpStatus(0);
-        if (isTimeout(e)) {
+        if (isTransportTimeout(error)) {
             result.setOutcome(FastApiAcceptanceResult.OUTCOME_TIMEOUT);
             result.setErrorCode(FastApiAcceptanceResult.ERROR_TIMEOUT);
             result.setErrorMessage("FastAPI request timed out");
@@ -352,8 +373,8 @@ public class FastApiAnalysisClient {
         return result;
     }
 
-    private boolean isTimeout(ResourceAccessException e) {
-        Throwable current = e;
+    static boolean isTransportTimeout(Throwable error) {
+        Throwable current = error;
         while (current != null) {
             if (current instanceof SocketTimeoutException) {
                 return true;
@@ -364,6 +385,17 @@ public class FastApiAnalysisClient {
                 if (lower.contains("timed out") || lower.contains("timeout")) {
                     return true;
                 }
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
+    static boolean isNetworkIoFailure(Throwable error) {
+        Throwable current = error;
+        while (current != null) {
+            if (current instanceof IOException) {
+                return true;
             }
             current = current.getCause();
         }
@@ -405,6 +437,71 @@ public class FastApiAnalysisClient {
             return null;
         }
         return node.booleanValue();
+    }
+
+    private void logErrorResponse(int status, String body, UUID jobId) {
+        String prefix = status >= 500 ? "FASTAPI_SERVER_ERROR" : "FASTAPI_CLIENT_ERROR";
+        String errorCode = null;
+        String message = null;
+        JsonNode root = readObjectQuiet(body);
+        if (root != null) {
+            errorCode = scalarText(root, "error_code");
+            message = scalarText(root, "message");
+        }
+        log.error("{} status={} error_code={} message={} trace_id={} job_id={}",
+                prefix,
+                status,
+                boundLogValue(errorCode, 100),
+                boundLogValue(message, 200),
+                currentTraceId(),
+                jobId);
+    }
+
+    private String scalarText(JsonNode root, String field) {
+        if (root == null) {
+            return null;
+        }
+        JsonNode node = root.get(field);
+        if (node == null || node.isNull() || node.isArray() || node.isObject()) {
+            return null;
+        }
+        if (!node.isTextual() && !node.isNumber() && !node.isBoolean()) {
+            return null;
+        }
+        String value = node.asText();
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        return value;
+    }
+
+    private String boundLogValue(String value, int maxLength) {
+        if (value == null) {
+            return null;
+        }
+        String singleLine = value.replace('\r', ' ').replace('\n', ' ');
+        if (!internalToken.isEmpty()) {
+            singleLine = singleLine.replace(internalToken, "[redacted]");
+        }
+        if (singleLine.length() <= maxLength) {
+            return singleLine;
+        }
+        return singleLine.substring(0, maxLength);
+    }
+
+    private JsonNode readObjectQuiet(String body) {
+        if (body == null || body.isBlank()) {
+            return null;
+        }
+        try {
+            JsonNode root = objectMapper.readTree(body);
+            if (root == null || !root.isObject()) {
+                return null;
+            }
+            return root;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private JsonNode tryReadObject(String body) {

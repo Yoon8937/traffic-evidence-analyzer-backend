@@ -46,8 +46,11 @@ public class AnalysisJobClaimService {
                     FROM analysis_jobs
                     WHERE status = :pending
                       AND accepted_at IS NULL
-                      AND error_code IN (""" + inList(AnalysisJobService.RETRYABLE_ERROR_CODES) + """
-                      )
+                      AND (
+                            error_code IN (""" + inList(AnalysisJobService.RETRYABLE_ERROR_CODES) + """
+                            )
+                            OR (error_code IS NULL AND dispatch_inflight = TRUE)
+                          )
                       AND (
                             dispatch_inflight = TRUE
                             OR (retry_count = 0 AND (updated_at IS NULL OR updated_at <= :firstDue))
@@ -55,7 +58,7 @@ public class AnalysisJobClaimService {
                             OR (retry_count >= :maxResends)
                           )
                       AND (scheduler_lease_until IS NULL OR scheduler_lease_until <= :now)
-                    ORDER BY updated_at NULLS FIRST
+                    ORDER BY created_at ASC, id ASC
                     LIMIT :batchSize
                     FOR UPDATE SKIP LOCKED
                 )
@@ -80,6 +83,49 @@ public class AnalysisJobClaimService {
         query.setParameter("task", AnalysisJob.SCHEDULER_TASK_DISPATCH);
         query.setParameter("token", token);
         return loadClaimed(query, AnalysisJob.SCHEDULER_TASK_DISPATCH, owner, token);
+    }
+
+    /**
+     * Claim one job for an upload dispatch. Commits before HTTP.
+     * A live lease is left unchanged.
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public SchedulerLease claimUploadDispatch(UUID jobId, int leaseSeconds, String owner) {
+        if (jobId == null || owner == null || owner.isBlank() || leaseSeconds <= 0) {
+            return null;
+        }
+        String token = newLeaseToken();
+        String task = AnalysisJob.SCHEDULER_TASK_DISPATCH;
+        LocalDateTime now = LocalDateTime.now();
+        int updated = entityManager.createNativeQuery("""
+                        UPDATE analysis_jobs
+                        SET scheduler_lease_until = :until,
+                            scheduler_lease_owner = :owner,
+                            scheduler_lease_task = :task,
+                            scheduler_lease_token = :token,
+                            dispatch_inflight = TRUE
+                        WHERE id = :id
+                          AND status = :pending
+                          AND accepted_at IS NULL
+                          AND (scheduler_lease_until IS NULL OR scheduler_lease_until <= :now)
+                          AND (
+                                error_code IN (""" + inList(AnalysisJobService.RETRYABLE_ERROR_CODES) + """
+                                )
+                                OR error_code IS NULL
+                              )
+                        """)
+                .setParameter("until", Timestamp.valueOf(now.plusSeconds(leaseSeconds)))
+                .setParameter("owner", owner)
+                .setParameter("task", task)
+                .setParameter("token", token)
+                .setParameter("id", jobId)
+                .setParameter("pending", AnalysisJob.STATUS_PENDING)
+                .setParameter("now", Timestamp.valueOf(now))
+                .executeUpdate();
+        if (updated != 1) {
+            return null;
+        }
+        return new SchedulerLease(jobId, owner, task, token);
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
@@ -280,6 +326,26 @@ public class AnalysisJobClaimService {
         work.accept(job);
         if (clearDispatchInFlight) {
             setDispatchInFlightInternal(lease.getJobId(), false);
+        }
+        return true;
+    }
+
+    /**
+     * Lock and apply a post-HTTP result when the caller has no scheduler lease.
+     * The HTTP call stays outside this transaction.
+     */
+    @Transactional
+    public boolean applyWithoutLease(UUID jobId, Consumer<AnalysisJob> work, boolean clearDispatchInFlight) {
+        if (jobId == null || work == null) {
+            return false;
+        }
+        AnalysisJob job = analysisJobRepository.findByIdForUpdate(jobId).orElse(null);
+        if (job == null) {
+            return false;
+        }
+        work.accept(job);
+        if (clearDispatchInFlight) {
+            setDispatchInFlightInternal(jobId, false);
         }
         return true;
     }

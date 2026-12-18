@@ -3,6 +3,7 @@ package com.backend.analysis;
 import com.backend.exception.CallbackConflictException;
 import com.backend.exception.CallbackValidationException;
 import com.backend.exception.JobNotFoundException;
+import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -19,10 +20,12 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
@@ -38,6 +41,9 @@ class AnalysisResultCallbackServiceTest {
     @Mock
     private AnalysisResultRepository analysisResultRepository;
 
+    @Mock
+    private EntityManager entityManager;
+
     private AnalysisResultCallbackService service;
     private JsonMapper objectMapper;
 
@@ -47,12 +53,11 @@ class AnalysisResultCallbackServiceTest {
         AnalysisResultPersistService persistService = new AnalysisResultPersistService(
                 analysisJobRepository,
                 analysisResultRepository,
+                entityManager,
                 objectMapper
         );
         service = new AnalysisResultCallbackService(persistService);
         lenient().when(analysisJobRepository.save(any(AnalysisJob.class)))
-                .thenAnswer(invocation -> invocation.getArgument(0));
-        lenient().when(analysisResultRepository.save(any(AnalysisResult.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
     }
 
@@ -65,13 +70,15 @@ class AnalysisResultCallbackServiceTest {
         service.handleResult(job.getId(), payload(job.getId(), completedJson(job.getId(), 2)));
 
         ArgumentCaptor<AnalysisResult> resultCaptor = ArgumentCaptor.forClass(AnalysisResult.class);
-        verify(analysisResultRepository).save(resultCaptor.capture());
+        verify(entityManager).persist(resultCaptor.capture());
+        verify(analysisResultRepository, never()).save(any(AnalysisResult.class));
         AnalysisResult saved = resultCaptor.getValue();
 
         assertEquals(AnalysisJob.STATUS_COMPLETED, job.getStatus());
         assertEquals(LocalDateTime.of(2026, 11, 24, 4, 5), job.getFinishedAt());
         assertNull(job.getErrorCode());
         assertNull(job.getErrorMessage());
+        assertNotNull(saved.getId());
         assertEquals(job.getId(), saved.getAnalysisJobId());
         assertEquals(Boolean.TRUE, saved.getIsValid());
         assertEquals(Boolean.TRUE, saved.getViolationDetected());
@@ -92,7 +99,8 @@ class AnalysisResultCallbackServiceTest {
         service.handleResult(job.getId(), payload(job.getId(), completedJson(job.getId(), 0)));
 
         assertEquals(AnalysisJob.STATUS_COMPLETED, job.getStatus());
-        verify(analysisResultRepository).save(any(AnalysisResult.class));
+        verify(entityManager).persist(any(AnalysisResult.class));
+        verify(analysisResultRepository, never()).save(any(AnalysisResult.class));
     }
 
     @Test
@@ -104,7 +112,7 @@ class AnalysisResultCallbackServiceTest {
         service.handleResult(job.getId(), payload(job.getId(), completedJson(job.getId(), 0)));
 
         ArgumentCaptor<AnalysisResult> captor = ArgumentCaptor.forClass(AnalysisResult.class);
-        verify(analysisResultRepository).save(captor.capture());
+        verify(entityManager).persist(captor.capture());
         assertEquals(Boolean.FALSE, captor.getValue().getViolationDetected());
     }
 
@@ -119,7 +127,7 @@ class AnalysisResultCallbackServiceTest {
         service.handleResult(job.getId(), payload(job.getId(), json));
 
         ArgumentCaptor<AnalysisResult> captor = ArgumentCaptor.forClass(AnalysisResult.class);
-        verify(analysisResultRepository).save(captor.capture());
+        verify(entityManager).persist(captor.capture());
         JsonNode summary = captor.getValue().getResultData().get("summary");
         assertNull(captor.getValue().getViolationDetected());
         assertTrue(summary.get("violation_count") == null || summary.get("violation_count").isMissingNode());
@@ -134,7 +142,7 @@ class AnalysisResultCallbackServiceTest {
         service.handleResult(job.getId(), payload(job.getId(), completedJson(job.getId(), null)));
 
         ArgumentCaptor<AnalysisResult> captor = ArgumentCaptor.forClass(AnalysisResult.class);
-        verify(analysisResultRepository).save(captor.capture());
+        verify(entityManager).persist(captor.capture());
         JsonNode summary = captor.getValue().getResultData().get("summary");
         assertTrue(summary.get("frames").isNull());
         assertTrue(summary.get("fps").isNull());
@@ -153,6 +161,7 @@ class AnalysisResultCallbackServiceTest {
 
         service.handleResult(job.getId(), payload(job.getId(), completedJson(job.getId(), 2)));
 
+        verify(entityManager, never()).persist(any(AnalysisResult.class));
         verify(analysisResultRepository, never()).save(any(AnalysisResult.class));
         verify(analysisJobRepository, never()).save(any(AnalysisJob.class));
         assertEquals(AnalysisJob.STATUS_COMPLETED, job.getStatus());
@@ -168,6 +177,7 @@ class AnalysisResultCallbackServiceTest {
 
         assertThrows(CallbackConflictException.class,
                 () -> service.handleResult(job.getId(), payload(job.getId(), completedJson(job.getId(), 0))));
+        verify(entityManager, never()).persist(any(AnalysisResult.class));
         verify(analysisResultRepository, never()).save(any(AnalysisResult.class));
     }
 
@@ -183,6 +193,7 @@ class AnalysisResultCallbackServiceTest {
                 () -> service.handleResult(job.getId(), payload(job.getId(), completedJson(job.getId(), 2))));
         assertEquals(AnalysisJob.STATUS_FAILED, job.getStatus());
         assertEquals("ANALYSIS_FAILED", job.getErrorCode());
+        verify(entityManager, never()).persist(any(AnalysisResult.class));
         verify(analysisResultRepository, never()).save(any(AnalysisResult.class));
     }
 
@@ -195,6 +206,7 @@ class AnalysisResultCallbackServiceTest {
 
         assertThrows(CallbackConflictException.class,
                 () -> service.handleResult(job.getId(), payload(job.getId(), completedJson(job.getId(), 2))));
+        verify(entityManager, never()).persist(any(AnalysisResult.class));
         verify(analysisResultRepository, never()).save(any(AnalysisResult.class));
     }
 
@@ -238,6 +250,7 @@ class AnalysisResultCallbackServiceTest {
         assertThrows(CallbackValidationException.class,
                 () -> service.handleResult(job.getId(), payload(job.getId(), json)));
         verify(analysisJobRepository, never()).findByIdForUpdate(any());
+        verify(entityManager, never()).persist(any(AnalysisResult.class));
         verify(analysisResultRepository, never()).save(any(AnalysisResult.class));
     }
 
@@ -246,8 +259,8 @@ class AnalysisResultCallbackServiceTest {
         AnalysisJob job = pendingJob();
         when(analysisJobRepository.findByIdForUpdate(job.getId())).thenReturn(Optional.of(job));
         when(analysisResultRepository.findByAnalysisJobId(job.getId())).thenReturn(Optional.empty());
-        when(analysisResultRepository.save(any(AnalysisResult.class)))
-                .thenThrow(new DataIntegrityViolationException("db"));
+        doThrow(new DataIntegrityViolationException("db"))
+                .when(entityManager).persist(any(AnalysisResult.class));
 
         assertThrows(DataIntegrityViolationException.class,
                 () -> service.handleResult(job.getId(), payload(job.getId(), completedJson(job.getId(), 1))));
@@ -265,7 +278,8 @@ class AnalysisResultCallbackServiceTest {
 
         assertThrows(DataIntegrityViolationException.class,
                 () -> service.handleResult(job.getId(), payload(job.getId(), completedJson(job.getId(), 1))));
-        verify(analysisResultRepository).save(any(AnalysisResult.class));
+        verify(entityManager).persist(any(AnalysisResult.class));
+        verify(analysisResultRepository, never()).save(any(AnalysisResult.class));
     }
 
     @Test
@@ -276,10 +290,10 @@ class AnalysisResultCallbackServiceTest {
 
         service.handleResult(job.getId(), payload(job.getId(), completedJson(job.getId(), 1)));
 
-        InOrder order = inOrder(analysisJobRepository, analysisResultRepository);
+        InOrder order = inOrder(analysisJobRepository, analysisResultRepository, entityManager);
         order.verify(analysisJobRepository).findByIdForUpdate(job.getId());
         order.verify(analysisResultRepository).findByAnalysisJobId(job.getId());
-        order.verify(analysisResultRepository).save(any(AnalysisResult.class));
+        order.verify(entityManager).persist(any(AnalysisResult.class));
         order.verify(analysisJobRepository).save(any(AnalysisJob.class));
     }
 

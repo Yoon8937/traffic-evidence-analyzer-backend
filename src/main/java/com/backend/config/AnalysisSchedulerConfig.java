@@ -1,6 +1,8 @@
 package com.backend.config;
 
 import com.backend.analysis.AnalysisSchedulerProperties;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Configuration;
@@ -12,6 +14,16 @@ import org.springframework.scheduling.config.ScheduledTaskRegistrar;
 @Configuration
 @EnableConfigurationProperties(AnalysisSchedulerProperties.class)
 public class AnalysisSchedulerConfig {
+
+    private static final Logger log = LoggerFactory.getLogger(AnalysisSchedulerConfig.class);
+
+    public AnalysisSchedulerConfig(AnalysisSchedulerProperties properties) {
+        log.info(
+                "analysis scheduler enabled={} dispatchIntervalMs={}",
+                properties.getScheduler().isEnabled(),
+                properties.getScheduler().getDispatchIntervalMs()
+        );
+    }
 
     @Configuration
     @EnableScheduling

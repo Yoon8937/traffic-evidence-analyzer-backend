@@ -6,6 +6,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 public class AnalysisSchedulerProperties {
 
     private int processingTimeoutMinutes = 30;
+    private long unacceptedWarnSeconds = 3600;
     private final Scheduler scheduler = new Scheduler();
 
     public int getProcessingTimeoutMinutes() {
@@ -16,13 +17,21 @@ public class AnalysisSchedulerProperties {
         this.processingTimeoutMinutes = processingTimeoutMinutes;
     }
 
+    public long getUnacceptedWarnSeconds() {
+        return unacceptedWarnSeconds;
+    }
+
+    public void setUnacceptedWarnSeconds(long unacceptedWarnSeconds) {
+        this.unacceptedWarnSeconds = unacceptedWarnSeconds;
+    }
+
     public Scheduler getScheduler() {
         return scheduler;
     }
 
     public static class Scheduler {
         private boolean enabled = false;
-        private long dispatchIntervalMs = 1000;
+        private long dispatchIntervalMs = 30000;
         private long recoveryIntervalMs = 10000;
         private long timeoutIntervalMs = 30000;
         private int batchSize = 20;

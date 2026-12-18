@@ -10,6 +10,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.UUID;
 
@@ -41,7 +42,7 @@ public class AnalysisJobScheduler {
         this.instanceId = UUID.randomUUID().toString();
     }
 
-    @Scheduled(fixedDelayString = "${app.analysis.scheduler.dispatch-interval-ms:1000}")
+    @Scheduled(fixedDelayString = "${app.analysis.scheduler.dispatch-interval-ms:30000}")
     public void dispatchRetries() {
         runBatch(AnalysisJob.SCHEDULER_TASK_DISPATCH, this::claimDispatch, this::retryDispatch);
     }
@@ -82,7 +83,9 @@ public class AnalysisJobScheduler {
 
     private List<ClaimedJob> claimTimeout() {
         LocalDateTime now = LocalDateTime.now();
-        LocalDateTime startedBefore = now.minusMinutes(properties.getProcessingTimeoutMinutes());
+        // started_at is the UTC wall clock from UtcDateTimes.parse, not the JVM zone.
+        LocalDateTime startedBefore = LocalDateTime.now(ZoneOffset.UTC)
+                .minusMinutes(properties.getProcessingTimeoutMinutes());
         return claimService.claimTimeoutJobs(
                 properties.getScheduler().getBatchSize(),
                 now,
@@ -92,17 +95,44 @@ public class AnalysisJobScheduler {
         );
     }
 
-    private void retryDispatch(ClaimedJob claimed) {
+    private boolean retryDispatch(ClaimedJob claimed) {
         AnalysisJob job = claimed.getJob();
+        warnIfUnacceptedTooLong(job);
         Video video = videoRepository.findById(job.getVideoId()).orElse(null);
         if (video == null || video.getS3Key() == null || video.getS3Key().isBlank()) {
             log.error("POST retry skipped because video object key is missing");
-            return;
+            return true;
         }
-        analysisJobService.dispatchToFastApi(job, video.getS3Key(), claimed.getLease());
+        FastApiAcceptanceResult result = analysisJobService.dispatchToFastApi(
+                job,
+                video.getS3Key(),
+                claimed.getLease()
+        );
+        return !stopsDispatchCycle(result);
     }
 
-    private void recoverOne(ClaimedJob claimed) {
+    private boolean stopsDispatchCycle(FastApiAcceptanceResult result) {
+        return result != null
+                && AnalysisJobService.NON_COUNTING_DISPATCH_ERROR_CODES.contains(result.getErrorCode());
+    }
+
+    private void warnIfUnacceptedTooLong(AnalysisJob job) {
+        if (job == null
+                || job.getAcceptedAt() != null
+                || !AnalysisJob.STATUS_PENDING.equals(job.getStatus())
+                || job.getCreatedAt() == null) {
+            return;
+        }
+        long warnSeconds = properties.getUnacceptedWarnSeconds();
+        if (warnSeconds <= 0) {
+            return;
+        }
+        if (!job.getCreatedAt().plusSeconds(warnSeconds).isAfter(LocalDateTime.now())) {
+            log.warn("unaccepted analysis job exceeded warn threshold");
+        }
+    }
+
+    private boolean recoverOne(ClaimedJob claimed) {
         FastApiJobStatusResponse response = analysisJobService.recoverJobStatus(
                 claimed.getJob(),
                 claimed.getLease()
@@ -112,26 +142,32 @@ public class AnalysisJobScheduler {
             log.info("GET recovery processed. outcome={}, remoteStatus={}",
                     response.getOutcome(), response.getStatus());
         }
+        return true;
     }
 
-    private void timeoutOne(ClaimedJob claimed) {
+    private boolean timeoutOne(ClaimedJob claimed) {
         AnalysisJob job = claimed.getJob();
         log.info("PROCESSING timeout detected");
         FastApiJobStatusResponse response = fastApiAnalysisClient.getJobStatus(job.getId());
+        if (response != null && FastApiJobStatusResponse.OUTCOME_NOT_FOUND.equals(response.getOutcome())) {
+            analysisJobService.markFastApiJobNotFound(job, claimed.getLease());
+            return true;
+        }
         if (response == null || !FastApiJobStatusResponse.OUTCOME_REMOTE.equals(response.getOutcome())) {
             log.warn("PROCESSING timeout GET failed. outcome={}",
                     response == null ? "null" : response.getOutcome());
-            return;
+            return true;
         }
         MDC.put("status", response.getStatus());
         if ("COMPLETED".equals(response.getStatus()) || "FAILED".equals(response.getStatus())
                 || "ACCEPTED".equals(response.getStatus())) {
             analysisJobService.applyFetchedStatus(job, response, claimed.getLease());
-            return;
+            return true;
         }
         if ("PROCESSING".equals(response.getStatus())) {
             analysisJobService.markProcessingTimeout(job, claimed.getLease());
         }
+        return true;
     }
 
     private void runBatch(String schedulerType, Claimer claimer, JobWorker worker) {
@@ -142,8 +178,12 @@ public class AnalysisJobScheduler {
         try {
             List<ClaimedJob> claimed = claimer.claim();
             log.info("scheduler claimed jobs. count={}", claimed.size());
-            for (ClaimedJob item : claimed) {
-                processOne(schedulerType, item, worker);
+            for (int i = 0; i < claimed.size(); i++) {
+                boolean keepGoing = processOne(schedulerType, claimed.get(i), worker);
+                if (!keepGoing) {
+                    releaseUnprocessed(claimed, i + 1);
+                    break;
+                }
             }
         } catch (RuntimeException e) {
             log.error("scheduler batch failed. error_type={}", e.getClass().getSimpleName());
@@ -161,17 +201,19 @@ public class AnalysisJobScheduler {
         }
     }
 
-    private void processOne(String schedulerType, ClaimedJob claimed, JobWorker worker) {
+    private boolean processOne(String schedulerType, ClaimedJob claimed, JobWorker worker) {
         AnalysisJob job = claimed.getJob();
         MDC.put("job_id", job.getId() == null ? "" : job.getId().toString());
         MDC.put("video_id", job.getVideoId() == null ? "" : job.getVideoId().toString());
         MDC.put("status", job.getStatus());
         long started = System.nanoTime();
+        boolean keepGoing = true;
         try {
-            worker.process(claimed);
+            keepGoing = worker.process(claimed);
         } catch (RuntimeException e) {
             MDC.put("error_type", e.getClass().getSimpleName());
             log.error("scheduler job failed");
+            keepGoing = true;
         } finally {
             long elapsedMs = (System.nanoTime() - started) / 1_000_000;
             MDC.put("duration_ms", Long.toString(elapsedMs));
@@ -184,6 +226,17 @@ public class AnalysisJobScheduler {
             MDC.remove("duration_ms");
             MDC.remove("error_type");
         }
+        return keepGoing;
+    }
+
+    private void releaseUnprocessed(List<ClaimedJob> claimed, int fromIndex) {
+        for (int i = fromIndex; i < claimed.size(); i++) {
+            try {
+                claimService.releaseLease(claimed.get(i).getLease());
+            } catch (RuntimeException e) {
+                log.error("lease release failed. error_type={}", e.getClass().getSimpleName());
+            }
+        }
     }
 
     @FunctionalInterface
@@ -193,6 +246,6 @@ public class AnalysisJobScheduler {
 
     @FunctionalInterface
     private interface JobWorker {
-        void process(ClaimedJob claimed);
+        boolean process(ClaimedJob claimed);
     }
 }

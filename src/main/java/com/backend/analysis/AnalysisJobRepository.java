@@ -8,6 +8,7 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.Collection;
@@ -47,6 +48,7 @@ public interface AnalysisJobRepository extends JpaRepository<AnalysisJob, UUID> 
     );
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Transactional
     @Query("select j from AnalysisJob j where j.id = :id")
     Optional<AnalysisJob> findByIdForUpdate(@Param("id") UUID id);
 
