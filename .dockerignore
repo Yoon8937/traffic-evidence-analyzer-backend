@@ -1,0 +1,33 @@
+# Git
+.git
+.gitignore
+
+
+# Secrets
+.env
+.env.*
+**/application-secret.properties
+
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+
+# OS
+.DS_Store
+
+
+# Logs
+*.log
+logs/
+
+
+# Test
+src/test/
+
+
+# Env File
+.env
+.env.*
