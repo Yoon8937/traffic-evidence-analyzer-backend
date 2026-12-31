@@ -1,0 +1,31 @@
+name: frist ci
+
+# on
+#  workflow_dispatch:
+
+on:
+  push:
+    branches: ["ci/github-actions"]
+  pull_request:
+    branches: ["ci/github-actions"]
+
+
+jobs:
+  build-and-lastest:
+    runs-on: ubuntu-latest
+
+
+    steps:
+      - name: Checkout repository code
+        uses: actions/checkout@v4
+
+
+      - name: Build Dcoker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          tags: traffic-evidence-analyzer-backend:test
+          cache-from: type=gha
+          cache-to: type=gha, mode=max
