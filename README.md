@@ -1,41 +1,35 @@
 ### Traffic Violation Evidence Assistant ###
 
-## 1. 프로젝트 소개
-사용자가 신호 위반 차량을 촬영할 때, 신고에 필요한 영상 요소가 제대로 확보되고 있는지 자동으로 분석하여 사용자에게 안내하는 시스템
+## Docker 
+
+#### DB구성
+docker run -d  -p 5432:5432 --network tvea-network \
+--name tvea-postgres \
+-e POSTGRES_USER=postgres \
+-e POSTGRES_PASSWORD=1234 \
+postgres:16
 
 
-## 2. 프로젝트를 시작한 계기
-신호 위반 차량들을 동영상으로 찍어 신고하려고 했으나 교통국에서 반례를 함. 이유는 신고 증거 영상으로써 조건이 갖춰지지 않았기 때문이라고 함. 이에 사용자들이 신호 위반 차량 동영상을 찍을 때 신고 조건에 부합할 수 있도록 보조해주는 시스템
+#### 스프링 이미지 빌드
+docker build -t traffic-evidence-analyzer:test .
 
 
-## 3. 해결하려는 문제
-신호 위반 차량들을 동영상으로 찍으면서 신호등이 영상에 제대로 나오고 있는지, 차량 번호가 식별되고 있는지, 영상에 시간과 날짜가 나왔는지, 신호가 바뀌고 정지선을 넘었는지 등을 열려주기 위함. 
+
+#### 옵션으로 컨테이너 실행하기
+docker run -d -p 8080:8080 --network tvea-network \
+-e DB_URL="jdbc:postgresql://tvea-postgres:5432/tvea" \
+-e DB_USERNAME=tvea \
+-e DB_PASSWORD=1234 \
+-e AWS_S3_BUCKET="amz-s3-tvea-bucket" \
+-e AWS_ACCESS_KEY_ID="aws key" \
+-e AWS_SECRET_ACCESS_KEY="aws key" \
+-e INTERNAL_TOKEN="put your tokenn" \
+-e SPRING_INTERNAL_TOKEN="put your tocken" \
+--name testBackend traffic-evidence-analyzer:test
 
 
-## 4. 서비스 목표
 
-## 5. 사용자 시나리오
-
-## 6. 핵심 기능
-
-## 7. MVP 범위
-
-## 8. 시스템 아키텍처
-
-## 9. 기술 스택
-
-## 10. 데이터 흐름
-
-## 11. CI/CD
-
-## 12. AWS 인프라
-
-## 13. Kubernetes
-
-## 14. 모니터링
-
-## 15. 장애 대응 시나리오
-
-## 16. 향후 개선
-해당 서비스를 더 확장한다면 사용자들이 앱을 통해 찍은 영상들을 가지고 어떠한 지역?에서 신호 위반 차량이 많았는지 맵과 함께 알 수 있어 사용자들은 해당 구역을 지나갈 때 더욱 조심하게 된다. 
-또한 국민신고 관리자에게 어떤 구역에, 어느 시간 대에 신호 위반 차량이 많았는지 시각화를 통해 볼 수 있고, 특히 신호 위반 차량이 지속적으로 많이 발생하는 구역을 파악하여 신호위반 카메라를 설치할 수 있다. 
+#### .env파일로 실행하기
+docker run -d -p 8080:8080 --network tvea-network \
+--env-file .env \
+--name testBackend traffic-evidence-analyzer:test
